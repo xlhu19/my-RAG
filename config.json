@@ -1,0 +1,14 @@
+{
+  "api_key": "sk-najiuxqfwyofswewxoxvvwhyyxaqnazzkrwcmnajghhhbrrw",
+  "base_url": "https://api.siliconflow.cn/v1",
+  "doc_dir": "C:\\Users\\qmdjn\\WPSDrive\\151105299\\WPS云盘\\huxiaolei",
+  "store_dir": "index",
+  "embedding_model": "BAAI/bge-m3",
+  "embedding_dimensions": null,
+  "embedding_batch": 16,
+  "chat_model": "Qwen/Qwen2.5-7B-Instruct",
+  "top_k": 5,
+  "chunk_size": 500,
+  "enable_ocr": false,
+  "skip_no_text": true
+}

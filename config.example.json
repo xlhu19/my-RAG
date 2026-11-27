@@ -1,7 +1,7 @@
 {
-  "api_key": "sk-najiuxqfwyofswewxoxvvwhyyxaqnazzkrwcmnajghhhbrrw",
+  "api_key": "在这里填入你的 API Key（此文件只是模板，真实配置在 config.json，不入库）",
   "base_url": "https://api.siliconflow.cn/v1",
-  "doc_dir": "C:\\Users\\qmdjn\\WPSDrive\\151105299\\WPS云盘\\huxiaolei",
+  "doc_dir": "C:\\path\\to\\your\\docs",
   "store_dir": "index",
   "embedding_model": "BAAI/bge-m3",
   "embedding_dimensions": null,

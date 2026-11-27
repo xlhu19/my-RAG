@@ -159,71 +159,160 @@ def make_chunks(unit_texts, meta_base, chunk_size):
     return [{"meta": dict(meta_base, page=pg), "text": txt} for pg, txt in result]
 
 
-def main():
-    if "api_key" not in CFG or not CFG["api_key"] or "填入" in CFG["api_key"]:
-        sys.exit("请先在 config.json 里填入智谱 API Key")
-    doc_dir = CFG["doc_dir"]
-    all_chunks, stats, scanned_pages, skipped_no_text = [], {}, {}, {}
-    files = []
+def scan_files(doc_dir):
+    """扫描文档目录，返回 {rel: {"path","ext","md5"}}；按内容哈希去重（同内容副本只保留第一份）"""
+    out, seen_hash = {}, {}
     for root, _, names in os.walk(doc_dir):
         for n in names:
             if n.startswith((".~", "~$")):  # WPS/Office 临时锁文件
                 continue
-            if os.path.splitext(n)[1].lower() in DOCS:
-                files.append(os.path.join(root, n))
-    print(f"共发现 {len(files)} 份文档，开始解析...")
-
-    seen_hash = {}
-    for idx, fp in enumerate(sorted(files)):
-        ext = os.path.splitext(fp)[1].lower()
-        rel = os.path.relpath(fp, doc_dir)
-        meta_base = {"path": fp, "rel": rel, "category": rel.split(os.sep)[0], "type": ext[1:]}
-        # 按文件内容哈希去重（跳过内容完全相同的副本）
-        try:
-            fh = hashlib.md5(open(fp, "rb").read()).hexdigest()
-            if fh in seen_hash:
-                stats[rel] = f"跳过：内容与 {os.path.basename(seen_hash[fh])} 重复"
+            fp = os.path.join(root, n)
+            ext = os.path.splitext(n)[1].lower()
+            if ext not in DOCS:
                 continue
-            seen_hash[fh] = fp
-        except Exception:
-            pass
-        try:
-            if ext == ".pdf":
-                units, scanned, skipped = parse_pdf(fp)
-                if skipped:
-                    skipped_no_text[rel] = skipped
-            elif ext == ".docx":
-                units, scanned = parse_docx(fp), 0
-            elif ext == ".pptx":
-                units, scanned = parse_pptx(fp), 0
-            else:
-                stats[rel] = "跳过：旧版 .doc 格式，建议另存为 .docx"
-                continue
-            n = len(make_chunks(units, meta_base, CFG["chunk_size"]))
-            all_chunks.extend(make_chunks(units, meta_base, CFG["chunk_size"]))
-            stats[rel] = f"{n} 块"
-        except Exception as e:
-            stats[rel] = f"失败: {e}"
-        if (idx + 1) % 20 == 0:
-            print(f"  已解析 {idx + 1}/{len(files)}")
+            try:
+                fh = hashlib.md5(open(fp, "rb").read()).hexdigest()
+            except Exception:
+                fh = "unreadable"
+            rel = os.path.relpath(fp, doc_dir)
+            if fh in seen_hash and fh != "unreadable":
+                continue  # 内容与已有文件完全相同，跳过副本
+            seen_hash[fh] = rel
+            out[rel] = {"path": fp, "ext": ext, "md5": fh}
+    return out
 
-    ok = [v for v in stats.values() if not v.startswith(("失败", "跳过"))]
-    print(f"\n解析完成: 成功 {len(ok)} 份, 共 {len(all_chunks)} 个文本块")
 
-    print(f"开始向量化入库（{CFG['embedding_model']} @ {API_BASE}）...")
-    vectors = embed_texts([c["text"] for c in all_chunks])
-    store_dir = os.path.join(BASE, CFG["store_dir"])
+def parse_one(fp, ext, meta_base):
+    """解析单个文档，返回 (chunks, ocr_pages, no_text_pages)"""
+    if ext == ".pdf":
+        units, ocr_pages, skipped = parse_pdf(fp)
+        return make_chunks(units, meta_base, CFG["chunk_size"]), ocr_pages, skipped
+    if ext == ".docx":
+        return make_chunks(parse_docx(fp), meta_base, CFG["chunk_size"]), 0, 0
+    if ext == ".pptx":
+        return make_chunks(parse_pptx(fp), meta_base, CFG["chunk_size"]), 0, 0
+    return None, 0, 0  # .doc 等不支持
+
+
+def save_index(store_dir, chunks, vectors):
     os.makedirs(store_dir, exist_ok=True)
     np.save(os.path.join(store_dir, "vectors.npy"), vectors)
     with open(os.path.join(store_dir, "chunks.jsonl"), "w", encoding="utf-8") as f:
-        for c in all_chunks:
+        for c in chunks:
             f.write(json.dumps(c, ensure_ascii=False) + "\n")
 
-    print(f"入库完成: 索引保存在 {store_dir}")
-    if scanned_pages:
-        print(f"\n[提示] {len(scanned_pages)} 份 PDF 含扫描页，已通过本地 OCR 识别文字：")
-        for k, v in list(scanned_pages.items())[:10]:
-            print(f"  - {k} (OCR {v} 页)")
+
+def load_index(store_dir):
+    vpath, cpath = (os.path.join(store_dir, f) for f in ("vectors.npy", "chunks.jsonl"))
+    if not (os.path.exists(vpath) and os.path.exists(cpath)):
+        return None, None
+    vectors = np.load(vpath)
+    chunks = [json.loads(l) for l in open(cpath, encoding="utf-8")]
+    return vectors, chunks
+
+
+def full_rebuild(doc_dir, store_dir, files_map):
+    all_chunks, stats, skipped_no_text = [], {}, {}
+    for i, (rel, info) in enumerate(sorted(files_map.items())):
+        meta_base = {"path": info["path"], "rel": rel,
+                     "category": rel.split(os.sep)[0], "type": info["ext"][1:]}
+        try:
+            chunks, _, skipped = parse_one(info["path"], info["ext"], meta_base)
+            if chunks is None:
+                stats[rel] = "跳过：旧版 .doc 格式，建议另存为 .docx"
+                continue
+            if skipped:
+                skipped_no_text[rel] = skipped
+            all_chunks.extend(chunks)
+            stats[rel] = f"{len(chunks)} 块"
+        except Exception as e:
+            stats[rel] = f"失败: {e}"
+        if (i + 1) % 20 == 0:
+            print(f"  已解析 {i + 1}/{len(files_map)}")
+
+    ok = [v for v in stats.values() if not v.startswith(("失败", "跳过"))]
+    print(f"\n解析完成: 成功 {len(ok)} 份, 共 {len(all_chunks)} 个文本块")
+    print(f"开始向量化入库（{CFG['embedding_model']} @ {API_BASE}）...")
+    vectors = embed_texts([c["text"] for c in all_chunks])
+    save_index(store_dir, all_chunks, vectors)
+    report(stats, skipped_no_text, {})
+    return len(all_chunks)
+
+
+def incremental_update(doc_dir, store_dir, files_map):
+    """只解析新增/修改的文件，未变化的直接复用旧向量"""
+    vectors_old, chunks_old = load_index(store_dir)
+    if vectors_old is None:
+        print("[增量] 尚无索引，转为全量重建")
+        return full_rebuild(doc_dir, store_dir, files_map)
+
+    fpath = os.path.join(store_dir, "files.json")
+    recorded = {}
+    if os.path.exists(fpath):
+        recorded = json.load(open(fpath, encoding="utf-8"))
+    else:
+        # 首次增量：从现有索引反推每个文件的 MD5，之后即可精确比对
+        for c in chunks_old:
+            rel, path = c["meta"]["rel"], c["meta"]["path"]
+            if rel in recorded or not os.path.exists(path):
+                continue
+            try:
+                recorded[rel] = hashlib.md5(open(path, "rb").read()).hexdigest()
+            except Exception:
+                recorded[rel] = "unreadable"
+        json.dump(recorded, open(fpath, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+    added = [r for r, v in files_map.items() if r not in recorded]
+    changed = [r for r, v in files_map.items() if r in recorded and v["md5"] != recorded[r]]
+    removed = [r for r in recorded if r not in files_map]
+    unchanged = [r for r in files_map if r in recorded and files_map[r]["md5"] == recorded[r]]
+
+    if not added and not changed and not removed:
+        print(f"[增量] 无变化：{len(unchanged)} 份文档均未更新，索引保持不变")
+        return len(chunks_old)
+
+    print(f"[增量] 新增 {len(added)} / 修改 {len(changed)} / 删除 {len(removed)} / 未变 {len(unchanged)}")
+
+    # 保留未变化文件的旧向量
+    keep_idx = [i for i, c in enumerate(chunks_old) if c["meta"]["rel"] in unchanged]
+    keep_chunks = [chunks_old[i] for i in keep_idx]
+    keep_vectors = vectors_old[keep_idx] if keep_idx else np.zeros((0, vectors_old.shape[1]), dtype=np.float32)
+
+    # 解析并嵌入新增 + 修改的文件
+    new_chunks, skipped_no_text, stats = [], {}, {}
+    for rel in sorted(added + changed):
+        info = files_map[rel]
+        meta_base = {"path": info["path"], "rel": rel,
+                     "category": rel.split(os.sep)[0], "type": info["ext"][1:]}
+        try:
+            chunks, _, skipped = parse_one(info["path"], info["ext"], meta_base)
+            if chunks is None:
+                stats[rel] = "跳过：旧版 .doc 格式"
+                continue
+            if skipped:
+                skipped_no_text[rel] = skipped
+            new_chunks.extend(chunks)
+            stats[rel] = f"{len(chunks)} 块"
+        except Exception as e:
+            stats[rel] = f"失败: {e}"
+
+    if new_chunks:
+        print(f"向量化 {len(new_chunks)} 个新文本块...")
+        new_vectors = embed_texts([c["text"] for c in new_chunks])
+        vectors = np.vstack([keep_vectors, new_vectors]) if len(keep_vectors) else new_vectors
+    else:
+        vectors = keep_vectors
+    chunks = keep_chunks + new_chunks
+    save_index(store_dir, chunks, vectors)
+    report(stats, skipped_no_text, removed)
+    return len(chunks)
+
+
+def report(stats, skipped_no_text, removed):
+    if removed:
+        print(f"\n[提示] 已从索引移除 {len(removed)} 份文件：")
+        for k in removed[:10]:
+            print(f"  - {k}")
     if skipped_no_text:
         print(f"\n[提示] {len(skipped_no_text)} 份 PDF 含无文字页（扫描件），已按配置跳过：")
         for k, v in list(skipped_no_text.items())[:15]:
@@ -233,6 +322,24 @@ def main():
         print(f"\n[提示] {len(fails)} 份文件处理异常：")
         for k, v in fails.items():
             print(f"  - {k}: {v}")
+
+
+def main():
+    if "api_key" not in CFG or not CFG["api_key"] or "填入" in CFG["api_key"]:
+        sys.exit("请先在 config.json 里填入 API Key")
+    doc_dir = CFG["doc_dir"]
+    store_dir = os.path.join(BASE, CFG["store_dir"])
+    files_map = scan_files(doc_dir)
+    print(f"扫描到 {len(files_map)} 份文档（已按内容去重）")
+    if "--full" in sys.argv:
+        print("[全量重建模式]")
+        n = full_rebuild(doc_dir, store_dir, files_map)
+    else:
+        n = incremental_update(doc_dir, store_dir, files_map)
+    json.dump({r: v["md5"] for r, v in files_map.items()},
+              open(os.path.join(store_dir, "files.json"), "w", encoding="utf-8"),
+              ensure_ascii=False, indent=1)
+    print(f"入库完成: 索引共 {n} 个文本块，保存在 {store_dir}")
 
 
 if __name__ == "__main__":
